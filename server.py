@@ -1,0 +1,145 @@
+"""Self-hosted HTTP endpoint for explicit-image-classifier. Makes no outbound network calls.
+
+Copyright 2026 Navendu Pottekkat. Licensed under the Apache License, Version 2.0.
+
+POST /classify   body: raw image bytes, or multipart/form-data with a "file" field
+                 ?threshold=-3.70  override the block threshold (logit z)
+                 ?format=labels    return [{"label":"explicit","score"},{"label":"not_explicit","score"}]
+GET  /healthz
+"""
+import io, json, math, os, sys
+from email.parser import BytesParser
+from email.policy import HTTP
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from threading import Lock
+from urllib.parse import parse_qs, urlparse
+
+import numpy as np
+import onnxruntime as ort
+
+ort.disable_telemetry_events()  # ORT telemetry is on by default; our promise is zero outbound traffic
+from PIL import Image, ImageOps
+
+# A bare model.onnx, or the Hugging Face layout with onnx/model.onnx under the mounted folder.
+MODEL = os.environ.get("MODEL_PATH") or next(
+    (p for p in ("/model/model.onnx", "/model/onnx/model.onnx") if os.path.exists(p)), "/model/model.onnx")
+# HF exports bake the model's default threshold t0 into the head (P(explicit) = sigmoid(z - t0)); give it here to recover z.
+MODEL_T0 = float(os.environ.get("MODEL_T0", "-3.704980492591858"))
+THRESHOLD = float(os.environ.get("THRESHOLD", MODEL_T0))
+MAX_BYTES = int(os.environ.get("MAX_BYTES", str(20 * 1024 * 1024)))
+
+opts = ort.SessionOptions()
+opts.intra_op_num_threads = int(os.environ.get("THREADS", "0"))
+session = ort.InferenceSession(MODEL, opts, providers=["CPUExecutionProvider"])
+run_lock = Lock()  # one session, many request threads; ORT already parallelizes inside a run
+INPUT = session.get_inputs()[0]
+SIZE = INPUT.shape[-1]
+MEAN, STD = 0.5, 0.5
+_here = os.path.dirname(MODEL)
+_pre = next((p for p in (os.path.join(d, "preprocessor_config.json") for d in (_here, os.path.dirname(_here))) if os.path.exists(p)), "")  # HF puts onnx/ one level down
+if _pre:  # HF export: trust its own preprocessing over our defaults
+    _c = json.load(open(_pre))
+    SIZE = _c.get("size", {}).get("height", SIZE)
+    MEAN, STD = np.float32(_c.get("image_mean", MEAN)), np.float32(_c.get("image_std", STD))
+if not isinstance(SIZE, int):
+    raise SystemExit(f"model input {INPUT.shape} has no fixed size and no preprocessor_config.json")
+
+
+def preprocess(data: bytes) -> np.ndarray:
+    img = Image.open(io.BytesIO(data))
+    img = ImageOps.exif_transpose(img)
+    if img.mode in ("RGBA", "LA", "P"):
+        # transparent pixels composite on white, as a browser shows them
+        img = img.convert("RGBA")
+        bg = Image.new("RGB", img.size, (255, 255, 255))
+        bg.paste(img, mask=img.split()[-1])
+        img = bg
+    a = np.asarray(img.convert("RGB"), dtype=np.float32)
+    x = (resize_bilinear(a, SIZE) / 255.0 - MEAN) / STD
+    return x.transpose(2, 0, 1)[None]
+
+
+def _axis(n_in: int, n_out: int):
+    src = np.maximum((np.arange(n_out, dtype=np.float64) + 0.5) * (n_in / n_out) - 0.5, 0)
+    lo = np.minimum(src.astype(np.int64), n_in - 1)
+    return lo, np.minimum(lo + 1, n_in - 1), (src - lo).astype(np.float32)
+
+
+def resize_bilinear(a: np.ndarray, size: int) -> np.ndarray:
+    """Squash HxWx3 to size x size like torch interpolate(bilinear, align_corners=False, antialias=False).
+    The thresholds and published numbers were measured this way; PIL's resize antialiases on downscale
+    and shifts scores."""
+    y0, y1, wy = _axis(a.shape[0], size)
+    x0, x1, wx = _axis(a.shape[1], size)
+    rows = a[y0] * (1 - wy)[:, None, None] + a[y1] * wy[:, None, None]
+    return rows[:, x0] * (1 - wx)[None, :, None] + rows[:, x1] * wx[None, :, None]
+
+
+def classify(data: bytes) -> float:
+    x = preprocess(data)
+    with run_lock:
+        l = session.run(None, {INPUT.name: x})[0][0]
+    if len(l) == 1:
+        return float(l[0])
+    if INPUT.name == "pixel_values":  # HF export: [not_explicit, explicit] = [-(z-t0)/2, (z-t0)/2]
+        return float(l[1] - l[0]) + MODEL_T0
+    return float(l[0] - l[1])  # extension export: [z, 0], so softmax(...)[0] == sigmoid(z)
+
+
+def multipart_file(content_type: str, body: bytes) -> bytes:
+    msg = BytesParser(policy=HTTP).parsebytes(b"Content-Type: " + content_type.encode() + b"\r\n\r\n" + body)
+    for part in msg.iter_parts():
+        if part.get_param("name", header="content-disposition") == "file":
+            return part.get_payload(decode=True)
+    raise ValueError('multipart body has no "file" field')
+
+
+class Handler(BaseHTTPRequestHandler):
+    server_version = "explicit-image-classifier"
+
+    def _send(self, code: int, obj) -> None:
+        body = json.dumps(obj).encode()
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self):
+        if urlparse(self.path).path == "/healthz":
+            return self._send(200, {"ok": True})
+        self._send(404, {"error": "not found"})
+
+    def do_POST(self):
+        url = urlparse(self.path)
+        if url.path != "/classify":
+            return self._send(404, {"error": "not found"})
+        n = int(self.headers.get("Content-Length") or 0)
+        if n <= 0:
+            return self._send(400, {"error": "empty body"})
+        if n > MAX_BYTES:
+            return self._send(413, {"error": f"body over {MAX_BYTES} bytes"})
+        body = self.rfile.read(n)
+        q = parse_qs(url.query)
+        try:
+            ctype = self.headers.get("Content-Type", "")
+            data = multipart_file(ctype, body) if ctype.startswith("multipart/") else body
+            threshold = float(q.get("threshold", [THRESHOLD])[0])
+            z = classify(data)
+        except Exception as e:  # unreadable image or bad query: the caller's input, not a server fault
+            return self._send(400, {"error": str(e)})
+        # relative to the threshold, so score >= 0.5 or the top label blocks exactly what `explicit` blocks
+        d = max(-60.0, min(60.0, z - threshold))
+        p = 1 / (1 + math.exp(-d))
+        if q.get("format", [""])[0] == "labels":  # the shape of a transformers image-classification pipeline
+            return self._send(200, sorted([{"label": "explicit", "score": p}, {"label": "not_explicit", "score": 1 - p}], key=lambda r: -r["score"]))
+        self._send(200, {"explicit": z >= threshold, "z": round(z, 4), "threshold": threshold})
+
+    def log_message(self, fmt, *args):  # no request logging: image endpoints shouldn't leave traces by default
+        pass
+
+
+if __name__ == "__main__":
+    port = int(os.environ.get("PORT", "8080"))
+    print(f"explicit-image-classifier on :{port} (model {MODEL}, threshold {THRESHOLD})", file=sys.stderr, flush=True)
+    ThreadingHTTPServer(("0.0.0.0", port), Handler).serve_forever()
