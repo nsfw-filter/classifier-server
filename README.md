@@ -37,7 +37,7 @@ curl -F file=@photo.jpg http://localhost:8080/classify
 
 Each label score is `sigmoid(z - threshold)`, so a score of 0.5 or more blocks exactly what `explicit` blocks. It isn't a calibrated probability.
 
-A bad image or query returns 400. A body over `MAX_BYTES` returns 413.
+A bad image or query returns 400, and a body over `MAX_BYTES` returns 413. If the model itself fails, the server returns 500.
 
 ## Settings
 
@@ -49,7 +49,8 @@ A bad image or query returns 400. A body over `MAX_BYTES` returns 413.
 | `PORT` | `8080` | |
 | `THREADS` | `0` (all cores) | ONNX Runtime threads per inference. |
 | `MAX_BYTES` | 20 MB | |
-| `TIMEOUT` | `60` | Seconds a client gets to send the request body, and to sit idle on any read. |
+| `MAX_PIXELS` | `50000000` | Larger images return 400 before they are decoded. |
+| `TIMEOUT` | `60` | Seconds a client gets to send its whole request, and to sit idle on any read or write. |
 | `MAX_CONNECTIONS` | `64` | Connections handled at once. More wait in the queue. |
 
 ## Test it on your images

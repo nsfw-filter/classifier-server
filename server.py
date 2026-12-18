@@ -7,11 +7,11 @@ POST /classify   body: raw image bytes, or multipart/form-data with a "file" fie
                  ?format=labels    return [{"label":"explicit","score"},{"label":"not_explicit","score"}]
 GET  /healthz
 """
-import io, json, math, os, sys, time
+import io, json, math, os, socket, sys
 from email.parser import BytesParser
 from email.policy import HTTP
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from threading import BoundedSemaphore, Lock
+from threading import BoundedSemaphore, Lock, Timer
 from urllib.parse import parse_qs, urlparse
 
 import numpy as np
@@ -27,6 +27,7 @@ MODEL = os.environ.get("MODEL_PATH") or next(
 MODEL_T0 = float(os.environ.get("MODEL_T0", "-3.704980492591858"))
 THRESHOLD = float(os.environ.get("THRESHOLD", MODEL_T0))
 MAX_BYTES = int(os.environ.get("MAX_BYTES", str(20 * 1024 * 1024)))
+MAX_PIXELS = int(os.environ.get("MAX_PIXELS", "50000000"))
 TIMEOUT = float(os.environ.get("TIMEOUT", "60"))
 MAX_CONNECTIONS = int(os.environ.get("MAX_CONNECTIONS", "64"))
 if not (math.isfinite(MODEL_T0) and math.isfinite(THRESHOLD)):
@@ -51,6 +52,8 @@ if not isinstance(SIZE, int):
 
 def preprocess(data: bytes) -> np.ndarray:
     img = Image.open(io.BytesIO(data))
+    if img.width * img.height > MAX_PIXELS:  # checked before decode: a few KB of PNG can expand to GBs
+        raise ValueError(f"image over {MAX_PIXELS} pixels")
     img = ImageOps.exif_transpose(img)
     if img.mode in ("RGBA", "LA", "P") or "transparency" in img.info:  # RGB and L PNGs can carry a color key
         # transparent pixels composite on white, as a browser shows them
@@ -84,7 +87,10 @@ def resize_bilinear(a: np.ndarray, size: int) -> np.ndarray:
 
 
 def classify(data: bytes) -> float:
-    x = preprocess(data)
+    return infer(preprocess(data))
+
+
+def infer(x: np.ndarray) -> float:
     with run_lock:
         l = session.run(None, {INPUT.name: x})[0][0]
     if len(l) == 1:
@@ -104,7 +110,29 @@ def multipart_file(content_type: str, body: bytes) -> bytes:
 
 class Handler(BaseHTTPRequestHandler):
     server_version = "explicit-image-classifier"
-    timeout = TIMEOUT  # idle limit on every socket read, so a stalled client can't hold a thread forever
+    timeout = TIMEOUT  # idle limit on every socket op, including writes to a client that stops reading
+
+    def setup(self):
+        super().setup()
+        # One deadline for request line, headers and body: a client sending a byte at a time never trips the idle limit.
+        self.expired = False
+        self.deadline = Timer(TIMEOUT, self._expire)
+        self.deadline.daemon = True
+        self.deadline.start()
+
+    def _expire(self):
+        self.expired = True
+        try:
+            self.connection.shutdown(socket.SHUT_RD)  # wakes the blocked read with EOF
+        except OSError:
+            pass
+
+    def parse_request(self):
+        return super().parse_request() and not self.expired
+
+    def finish(self):
+        self.deadline.cancel()
+        super().finish()
 
     def _send(self, code: int, obj) -> None:
         body = json.dumps(obj).encode()
@@ -123,13 +151,20 @@ class Handler(BaseHTTPRequestHandler):
         url = urlparse(self.path)
         if url.path != "/classify":
             return self._send(404, {"error": "not found"})
-        n = int(self.headers.get("Content-Length") or 0)
+        try:
+            n = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            return self._send(400, {"error": "invalid Content-Length"})
         if n <= 0:
             return self._send(400, {"error": "empty body"})
         if n > MAX_BYTES:
             return self._send(413, {"error": f"body over {MAX_BYTES} bytes"})
-        body = self._read_body(n)
-        if body is None:
+        try:
+            body = self.rfile.read(n)
+        except OSError:
+            body = b""
+        self.deadline.cancel()
+        if self.expired or len(body) < n:
             self.close_connection = True
             return
         q = parse_qs(url.query)
@@ -139,32 +174,19 @@ class Handler(BaseHTTPRequestHandler):
             threshold = float(q.get("threshold", [THRESHOLD])[0])
             if not math.isfinite(threshold):
                 raise ValueError("threshold must be a finite number")
-            z = classify(data)
+            x = preprocess(data)
         except Exception as e:  # unreadable image or bad query: the caller's input, not a server fault
             return self._send(400, {"error": str(e)})
+        try:
+            z = infer(x)
+        except Exception:
+            return self._send(500, {"error": "inference failed"})
         # relative to the threshold, so score >= 0.5 or the top label blocks exactly what `explicit` blocks
         d = max(-60.0, min(60.0, z - threshold))
         p = 1 / (1 + math.exp(-d))
         if q.get("format", [""])[0] == "labels":  # the shape of a transformers image-classification pipeline
             return self._send(200, sorted([{"label": "explicit", "score": p}, {"label": "not_explicit", "score": 1 - p}], key=lambda r: -r["score"]))
         self._send(200, {"explicit": z >= threshold, "z": round(z, 4), "threshold": threshold})
-
-    def _read_body(self, n: int):
-        # A total deadline, not just the idle timeout: a client dripping one byte at a time never idles.
-        deadline, buf = time.monotonic() + TIMEOUT, bytearray()
-        try:
-            while len(buf) < n:
-                left = deadline - time.monotonic()
-                if left <= 0:
-                    return None
-                self.connection.settimeout(left)
-                chunk = self.rfile.read1(n - len(buf))
-                if not chunk:
-                    return None
-                buf += chunk
-        except (TimeoutError, ConnectionError):
-            return None
-        return bytes(buf)
 
     def log_message(self, fmt, *args):  # no request logging: image endpoints shouldn't leave traces by default
         pass
