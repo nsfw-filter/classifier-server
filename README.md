@@ -49,6 +49,8 @@ A bad image or query returns 400. A body over `MAX_BYTES` returns 413.
 | `PORT` | `8080` | |
 | `THREADS` | `0` (all cores) | ONNX Runtime threads per inference. |
 | `MAX_BYTES` | 20 MB | |
+| `TIMEOUT` | `60` | Seconds a client gets to send the request body, and to sit idle on any read. |
+| `MAX_CONNECTIONS` | `64` | Connections handled at once. More wait in the queue. |
 
 ## Test it on your images
 
@@ -59,7 +61,7 @@ docker run --rm --network none -v "$PWD/model":/model:ro -v "$PWD":/data:ro \
   ghcr.io/nsfw-filter/classifier-server:1 python /app/evaluate.py /data/explicit /data/safe
 ```
 
-It prints how many explicit images are caught and how many safe ones are blocked at the default threshold, and at the thresholds that block 1% and 0.1% of your safe images. Add `--csv /data/scores.csv` (with `/data` mounted read-write) for every score.
+It prints how many explicit images are caught and how many safe ones are blocked at the default threshold, and at the thresholds that block 1% and 0.1% of your safe images. For every score, mount `/data` read-write and add `--csv /data/scores.csv`. The image runs as `nobody`, so also pass `--user "$(id -u):$(id -g)"` to let it write into your folder.
 
 ## Without Docker
 

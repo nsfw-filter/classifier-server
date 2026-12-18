@@ -16,7 +16,8 @@ EXT = {".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp", ".tif", ".tiff"}
 
 def score_dir(d):
     out = []
-    for root, _, files in os.walk(d):
+    # os.walk drops unreadable directories silently; say so, as for unreadable files
+    for root, _, files in os.walk(d, onerror=lambda e: print(f"skipped {e.filename}: {e}", file=sys.stderr)):
         for f in sorted(files):
             if os.path.splitext(f)[1].lower() not in EXT:
                 continue
@@ -48,16 +49,16 @@ def main():
         if k < len(zs):
             rows.append((f"{rate:.1%} of safe blocked", zs[k] + 1e-6))
     print(f"{len(ex)} explicit, {len(sf)} safe images\n")
-    print(f"{'threshold':<24}{'z':>8}  {'explicit caught':<22}safe blocked")
+    print(f"{'threshold':<24}{'z':>20}  {'explicit caught':<22}safe blocked")
     for name, t in rows:
-        print(f"{name:<24}{t:>8.3f}  {pct(sum(z >= t for _, z in ex), len(ex)):<22}{pct(sum(z >= t for _, z in sf), len(sf))}")
+        print(f"{name:<24}{t!r:>20}  {pct(sum(z >= t for _, z in ex), len(ex)):<22}{pct(sum(z >= t for _, z in sf), len(sf))}")
     if len(sf) < 1000:
         print("\nWith fewer than 1,000 safe images the 0.1% row is a rough estimate.")
     if a.csv:
         with open(a.csv, "w", newline="") as f:
             w = csv.writer(f)
             w.writerow(["path", "folder", "z"])
-            w.writerows([(p, "explicit", round(z, 4)) for p, z in ex] + [(p, "safe", round(z, 4)) for p, z in sf])
+            w.writerows([(p, "explicit", z) for p, z in ex] + [(p, "safe", z) for p, z in sf])
         print(f"\nScores written to {a.csv}")
 
 

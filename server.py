@@ -7,11 +7,11 @@ POST /classify   body: raw image bytes, or multipart/form-data with a "file" fie
                  ?format=labels    return [{"label":"explicit","score"},{"label":"not_explicit","score"}]
 GET  /healthz
 """
-import io, json, math, os, sys
+import io, json, math, os, sys, time
 from email.parser import BytesParser
 from email.policy import HTTP
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from threading import Lock
+from threading import BoundedSemaphore, Lock
 from urllib.parse import parse_qs, urlparse
 
 import numpy as np
@@ -27,6 +27,10 @@ MODEL = os.environ.get("MODEL_PATH") or next(
 MODEL_T0 = float(os.environ.get("MODEL_T0", "-3.704980492591858"))
 THRESHOLD = float(os.environ.get("THRESHOLD", MODEL_T0))
 MAX_BYTES = int(os.environ.get("MAX_BYTES", str(20 * 1024 * 1024)))
+TIMEOUT = float(os.environ.get("TIMEOUT", "60"))
+MAX_CONNECTIONS = int(os.environ.get("MAX_CONNECTIONS", "64"))
+if not (math.isfinite(MODEL_T0) and math.isfinite(THRESHOLD)):
+    raise SystemExit("MODEL_T0 and THRESHOLD must be finite numbers")
 
 opts = ort.SessionOptions()
 opts.intra_op_num_threads = int(os.environ.get("THREADS", "0"))
@@ -48,13 +52,13 @@ if not isinstance(SIZE, int):
 def preprocess(data: bytes) -> np.ndarray:
     img = Image.open(io.BytesIO(data))
     img = ImageOps.exif_transpose(img)
-    if img.mode in ("RGBA", "LA", "P"):
+    if img.mode in ("RGBA", "LA", "P") or "transparency" in img.info:  # RGB and L PNGs can carry a color key
         # transparent pixels composite on white, as a browser shows them
         img = img.convert("RGBA")
         bg = Image.new("RGB", img.size, (255, 255, 255))
         bg.paste(img, mask=img.split()[-1])
         img = bg
-    a = np.asarray(img.convert("RGB"), dtype=np.float32)
+    a = np.asarray(img.convert("RGB"))
     x = (resize_bilinear(a, SIZE) / 255.0 - MEAN) / STD
     return x.transpose(2, 0, 1)[None]
 
@@ -71,8 +75,12 @@ def resize_bilinear(a: np.ndarray, size: int) -> np.ndarray:
     and shifts scores."""
     y0, y1, wy = _axis(a.shape[0], size)
     x0, x1, wx = _axis(a.shape[1], size)
-    rows = a[y0] * (1 - wy)[:, None, None] + a[y1] * wy[:, None, None]
-    return rows[:, x0] * (1 - wx)[None, :, None] + rows[:, x1] * wx[None, :, None]
+    # Gather at output resolution so a 1,000,000x1 image can't allocate size x width floats.
+    # Same float32 ops in the same order as interpolating whole rows first, so results are bit-identical.
+    y0, y1, wy = y0[:, None], y1[:, None], wy[:, None, None]
+    left = a[y0, x0] * (1 - wy) + a[y1, x0] * wy
+    right = a[y0, x1] * (1 - wy) + a[y1, x1] * wy
+    return left * (1 - wx)[None, :, None] + right * wx[None, :, None]
 
 
 def classify(data: bytes) -> float:
@@ -96,6 +104,7 @@ def multipart_file(content_type: str, body: bytes) -> bytes:
 
 class Handler(BaseHTTPRequestHandler):
     server_version = "explicit-image-classifier"
+    timeout = TIMEOUT  # idle limit on every socket read, so a stalled client can't hold a thread forever
 
     def _send(self, code: int, obj) -> None:
         body = json.dumps(obj).encode()
@@ -119,12 +128,17 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(400, {"error": "empty body"})
         if n > MAX_BYTES:
             return self._send(413, {"error": f"body over {MAX_BYTES} bytes"})
-        body = self.rfile.read(n)
+        body = self._read_body(n)
+        if body is None:
+            self.close_connection = True
+            return
         q = parse_qs(url.query)
         try:
             ctype = self.headers.get("Content-Type", "")
             data = multipart_file(ctype, body) if ctype.startswith("multipart/") else body
             threshold = float(q.get("threshold", [THRESHOLD])[0])
+            if not math.isfinite(threshold):
+                raise ValueError("threshold must be a finite number")
             z = classify(data)
         except Exception as e:  # unreadable image or bad query: the caller's input, not a server fault
             return self._send(400, {"error": str(e)})
@@ -135,11 +149,47 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(200, sorted([{"label": "explicit", "score": p}, {"label": "not_explicit", "score": 1 - p}], key=lambda r: -r["score"]))
         self._send(200, {"explicit": z >= threshold, "z": round(z, 4), "threshold": threshold})
 
+    def _read_body(self, n: int):
+        # A total deadline, not just the idle timeout: a client dripping one byte at a time never idles.
+        deadline, buf = time.monotonic() + TIMEOUT, bytearray()
+        try:
+            while len(buf) < n:
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    return None
+                self.connection.settimeout(left)
+                chunk = self.rfile.read1(n - len(buf))
+                if not chunk:
+                    return None
+                buf += chunk
+        except (TimeoutError, ConnectionError):
+            return None
+        return bytes(buf)
+
     def log_message(self, fmt, *args):  # no request logging: image endpoints shouldn't leave traces by default
         pass
+
+
+class Server(ThreadingHTTPServer):
+    """Caps live connections; past the cap, new ones wait in the listen backlog instead of spawning threads."""
+    slots = BoundedSemaphore(MAX_CONNECTIONS)
+
+    def process_request(self, request, client_address):
+        self.slots.acquire()
+        try:
+            super().process_request(request, client_address)
+        except BaseException:
+            self.slots.release()
+            raise
+
+    def process_request_thread(self, request, client_address):
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self.slots.release()
 
 
 if __name__ == "__main__":
     port = int(os.environ.get("PORT", "8080"))
     print(f"explicit-image-classifier on :{port} (model {MODEL}, threshold {THRESHOLD})", file=sys.stderr, flush=True)
-    ThreadingHTTPServer(("0.0.0.0", port), Handler).serve_forever()
+    Server(("0.0.0.0", port), Handler).serve_forever()
