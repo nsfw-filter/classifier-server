@@ -11,10 +11,12 @@ pip install -U huggingface_hub
 hf download nsfw-filter/explicit-image-classifier --revision v6 \
   --include "onnx/model.onnx" "preprocessor_config.json" "config.json" --local-dir model
 
-docker run --rm -p 8080:8080 -v "$PWD/model":/model:ro ghcr.io/nsfw-filter/classifier-server:1
+docker run --rm -p 127.0.0.1:8080:8080 -v "$PWD/model":/model:ro ghcr.io/nsfw-filter/classifier-server:1
 ```
 
 Images are built for `linux/amd64` and `linux/arm64`.
+
+The port is published on localhost only. The server has no authentication or TLS, so to serve other machines, put it behind a proxy that adds both.
 
 The server finds `/model/model.onnx` or `/model/onnx/model.onnx` on its own. ONNX Runtime's telemetry is off. To rule out outbound traffic entirely, run the container on an internal Docker network (`docker network create --internal nsfw`) and reach it from your app on that network.
 
@@ -52,6 +54,7 @@ A bad image or query returns 400, and a body over `MAX_BYTES` returns 413. If th
 | `MAX_PIXELS` | `50000000` | Larger images return 400 before they are decoded. |
 | `TIMEOUT` | `60` | Seconds a client gets to send its whole request, and to sit idle on any read or write. |
 | `MAX_CONNECTIONS` | `64` | Connections handled at once. More wait in the queue. |
+| `MAX_DECODES` | `2` | Images decoded at once. At `MAX_PIXELS`, each decode peaks around 750 MiB, so size this to the container's memory. |
 
 ## Test it on your images
 

@@ -30,6 +30,7 @@ MAX_BYTES = int(os.environ.get("MAX_BYTES", str(20 * 1024 * 1024)))
 MAX_PIXELS = int(os.environ.get("MAX_PIXELS", "50000000"))
 TIMEOUT = float(os.environ.get("TIMEOUT", "60"))
 MAX_CONNECTIONS = int(os.environ.get("MAX_CONNECTIONS", "64"))
+MAX_DECODES = int(os.environ.get("MAX_DECODES", "2"))
 if not (math.isfinite(MODEL_T0) and math.isfinite(THRESHOLD)):
     raise SystemExit("MODEL_T0 and THRESHOLD must be finite numbers")
 
@@ -37,6 +38,7 @@ opts = ort.SessionOptions()
 opts.intra_op_num_threads = int(os.environ.get("THREADS", "0"))
 session = ort.InferenceSession(MODEL, opts, providers=["CPUExecutionProvider"])
 run_lock = Lock()  # one session, many request threads; ORT already parallelizes inside a run
+decode_slots = BoundedSemaphore(MAX_DECODES)  # a MAX_PIXELS image decodes to ~750 MiB, so cap how many decode at once
 INPUT = session.get_inputs()[0]
 SIZE = INPUT.shape[-1]
 MEAN, STD = 0.5, 0.5
@@ -174,7 +176,8 @@ class Handler(BaseHTTPRequestHandler):
             threshold = float(q.get("threshold", [THRESHOLD])[0])
             if not math.isfinite(threshold):
                 raise ValueError("threshold must be a finite number")
-            x = preprocess(data)
+            with decode_slots:
+                x = preprocess(data)
         except Exception as e:  # unreadable image or bad query: the caller's input, not a server fault
             return self._send(400, {"error": str(e)})
         try:
@@ -182,11 +185,13 @@ class Handler(BaseHTTPRequestHandler):
         except Exception:
             return self._send(500, {"error": "inference failed"})
         # relative to the threshold, so score >= 0.5 or the top label blocks exactly what `explicit` blocks
+        explicit = z >= threshold
         d = max(-60.0, min(60.0, z - threshold))
         p = 1 / (1 + math.exp(-d))
         if q.get("format", [""])[0] == "labels":  # the shape of a transformers image-classification pipeline
-            return self._send(200, sorted([{"label": "explicit", "score": p}, {"label": "not_explicit", "score": 1 - p}], key=lambda r: -r["score"]))
-        self._send(200, {"explicit": z >= threshold, "z": round(z, 4), "threshold": threshold})
+            labels = [{"label": "explicit", "score": p}, {"label": "not_explicit", "score": 1 - p}]
+            return self._send(200, labels if explicit else labels[::-1])  # order by the decision: p rounds to 0.5 right at the threshold
+        self._send(200, {"explicit": explicit, "z": round(z, 4), "threshold": threshold})
 
     def log_message(self, fmt, *args):  # no request logging: image endpoints shouldn't leave traces by default
         pass
